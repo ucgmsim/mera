@@ -264,22 +264,39 @@ impl Design {
         // without building it: column 0 is y, and column c >= 1 is column c - 1 of x.
         let nc = 1 + p;
         let yx = |r: usize, c: usize| if c == 0 { y[r] } else { x[r + n * (c - 1)] };
+        // The sums run over every observation, millions of them in a large set, and a
+        // plain running sum would lose digits to rounding at each addition: about
+        // n * 1e-16 of the total. That is too much, because `CrossedModel::profile` finds
+        // X'V^-1X by subtracting from X'X a number that is nearly as large (by a factor
+        // of 1 - 1e-10 or closer, for millions of records and a large theta). So each sum
+        // carries a second number with the rounding error of its additions (Neumaier's
+        // compensated summation), which keeps it good to about 1e-16 of the total.
         let mut zt_yx = vec![0.0; q * nc];
         let mut yx_yx = vec![0.0; nc * nc];
+        let mut zt_yx_error = vec![0.0; q * nc];
+        let mut yx_yx_error = vec![0.0; nc * nc];
         for r in 0..n {
             for c in 0..nc {
                 let value = yx(r, c);
                 // Z'[y X]: add this value to the sum of each level the observation has.
                 for f in 0..k {
                     if let Some(stacked) = level(f, r) {
-                        zt_yx[stacked + q * c] += value;
+                        let i = stacked + q * c;
+                        compensated_add(&mut zt_yx[i], &mut zt_yx_error[i], value);
                     }
                 }
                 // [y X]'[y X]: sums of products of two columns over all observations.
                 for c2 in 0..nc {
-                    yx_yx[c + nc * c2] += value * yx(r, c2);
+                    let i = c + nc * c2;
+                    compensated_add(&mut yx_yx[i], &mut yx_yx_error[i], value * yx(r, c2));
                 }
             }
+        }
+        for (sum, error) in zt_yx.iter_mut().zip(zt_yx_error) {
+            *sum += error;
+        }
+        for (sum, error) in yx_yx.iter_mut().zip(yx_yx_error) {
+            *sum += error;
         }
         Ok(Self {
             n,
@@ -355,6 +372,19 @@ impl Design {
             }
         }
     }
+}
+
+/// Adds `value` to `sum`, and the rounding error of that addition to `error`
+/// (Neumaier's variant of Kahan summation). `sum + error` is then the sum, to about the
+/// rounding of a single addition, however many values were added.
+fn compensated_add(sum: &mut f64, error: &mut f64, value: f64) {
+    let total = *sum + value;
+    *error += if sum.abs() >= value.abs() {
+        (*sum - total) + value
+    } else {
+        (value - total) + *sum
+    };
+    *sum = total;
 }
 
 #[cfg(test)]
@@ -492,5 +522,18 @@ mod tests {
         assert!(Design::from_full_codes(one_factor, &[1.0, f64::NAN, 3.0], &[], 0).is_err());
         assert!(Design::from_full_codes(one_factor, &[1.0, 2.0, 3.0], &[1.0, 1.0], 1).is_err());
         assert!(Design::from_full_codes(one_factor, &[1.0, 2.0, 3.0], &[1.0; 9], 3).is_err());
+    }
+
+    #[test]
+    fn sums_over_many_observations_keep_their_digits() {
+        // An orthonormal intercept column, as fit_lmm hands it over: X'X is exactly 1.
+        // A plain running sum of a million squares was off by about 1e-11, which is
+        // more than X'V^-1X itself for large sets and large theta.
+        let n = 1_000_000;
+        let events = (0..n).map(|r| r % 2).collect();
+        let x = vec![1.0 / (n as f64).sqrt(); n];
+        let d = Design::from_full_codes(&[events], &vec![0.0; n], &x, 1).unwrap();
+        assert!((d.yx_yx[3] - 1.0).abs() <= 4.0 * f64::EPSILON);
+        assert!((d.zt_yx[2] + d.zt_yx[3] - (n as f64).sqrt()).abs() <= 1e-12);
     }
 }

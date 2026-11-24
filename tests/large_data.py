@@ -15,7 +15,7 @@ from mera import _lmm
 
 
 def scattered_design(
-    n_events: int, n_sites: int, n_records: int, seed: int = 0
+    n_events: int, n_sites: int, n_records: int
 ) -> tuple[np.ndarray, np.ndarray]:
     """The event and site of every record, for events of very different sizes that are
     each recorded at the sites nearest to them.
@@ -26,7 +26,7 @@ def scattered_design(
     ``n_records``. Sites that no event reaches are left out, so there can be fewer than
     ``n_sites``.
     """
-    rng = np.random.default_rng(seed)
+    rng = np.random.default_rng(0)
     raw = rng.lognormal(0.0, 0.9, n_events)
     sizes = np.clip(np.round(raw / raw.sum() * n_records), 2, n_sites).astype(np.int64)
     # Rounding and the limits leave the total a little off: spread the difference over
@@ -66,15 +66,8 @@ def balanced_design(
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """A response with residual SD 1 where every site records every event exactly once,
     with the event and site label of each observation."""
-    rng = np.random.default_rng(3)
-    events = np.repeat(np.arange(n_events), n_sites)
-    sites = np.tile(np.arange(n_sites), n_events)
-    y = (
-        0.2
-        + sd_event * rng.normal(size=n_events)[events]
-        + sd_site * rng.normal(size=n_sites)[sites]
-        + rng.normal(size=events.size)
-    )
+    events, sites = crossed_design(n_events, n_sites, n_sites)
+    y = response(events, sites, sd_event, sd_site, 1.0, bias=0.2, seed=3)
     return y, events, sites
 
 
@@ -135,6 +128,16 @@ def engine_model(
     codes = [events.astype(np.int64), sites.astype(np.int64)]
     n_levels = [int(events.max()) + 1, int(sites.max()) + 1]
     return _lmm.CrossedModel(codes, n_levels, y - y.mean(), intercept, reml=True)
+
+
+def engine_xvx(
+    y: np.ndarray, events: np.ndarray, sites: np.ndarray, theta_event: float
+) -> float:
+    """X'V^-1X as the engine finds it for :func:`engine_model`, with a site theta of
+    zero."""
+    out = engine_model(y, events, sites).fit_at([theta_event, 0.0])
+    # vcov(beta) = sigma^2 (X'V^-1X)^-1, with one fixed effect
+    return float(out["sigma"] ** 2 / out["beta_cov"][0, 0])
 
 
 def xvx_without_site_effect(events: np.ndarray, theta_event: float) -> float:

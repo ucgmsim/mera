@@ -1,4 +1,4 @@
-from typing import Any, cast
+from typing import Any
 
 import numpy as np
 import pandas as pd
@@ -17,7 +17,7 @@ from example_data import (
 from large_data import anova_estimates, balanced_design
 
 from mera.example import maths_walkthrough as walkthrough
-from mera.lmm import _encode_labels, _note_of, _search, fit_lmm
+from mera.lmm import NEWTON_DIFFERENCE, _encode_labels, _note_of, _search, fit_lmm
 
 
 @pytest.mark.parametrize("data, intercept, site_term", LME4_FITS)
@@ -553,10 +553,15 @@ class Bowl:
         return self.deviance_and_gradient(theta)[0]
 
 
-# For the tests that call the search directly: two factors of 30 and 12 levels with one
-# record each, and no limit on omega that the tests come near.
-ONE_RECORD_PER_LEVEL = [np.ones(30), np.ones(12)]
-NO_LIMIT = np.full(2, 15.0)
+def search(model: Any, start: np.ndarray) -> tuple[np.ndarray, int, str | None]:
+    """The search on a stand-in for the engine's model, from the omega ``start`` to the
+    omega where it ends: for two factors of 30 and 12 levels with one record each, for
+    which omega is ``log(1 + theta^2)``."""
+    one_record_per_level = [np.ones(30), np.ones(12)]
+    theta, n_evals, failure = _search(
+        model, np.sqrt(np.expm1(start)), one_record_per_level
+    )
+    return np.log1p(np.square(theta)), n_evals, failure
 
 
 def test_confirming_a_short_jump_takes_one_evaluation(
@@ -572,9 +577,7 @@ def test_confirming_a_short_jump_takes_one_evaluation(
     best = np.array([0.6, 1.1])
     monkeypatch.setattr("mera.lmm.SCORING_MAX_STEPS", 0)
     model = Bowl(best, steepness=np.array([3.0, 5.0]))
-    omega, n_evals, failure = _search(
-        cast("Any", model), best + 1e-4, NO_LIMIT, ONE_RECORD_PER_LEVEL
-    )
+    omega, n_evals, failure = search(model, best + 1e-4)
     assert failure is None
     np.testing.assert_allclose(omega, best, atol=1e-9)
     assert n_evals == 4
@@ -597,10 +600,24 @@ def test_the_search_backs_away_from_a_theta_that_cannot_be_evaluated(
     monkeypatch.setattr("mera.lmm.NEWTON_MAX_STEPS", 0)
     monkeypatch.setattr("mera.lmm.DOWNHILL_FIRST_STEP", 8.0)
     model = Bowl(best, steepness=np.array([60.0, 24.0]), refuse_above=10.0)
-    omega, _, failure = _search(
-        cast("Any", model), best - 2.0, NO_LIMIT, ONE_RECORD_PER_LEVEL
-    )
+    omega, _, failure = search(model, best - 2.0)
     assert model.refused > 0
+    assert failure is None
+    np.testing.assert_allclose(omega, best, atol=1e-4)
+
+
+def test_the_downhill_search_takes_no_long_first_step(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The same search as in the test above, with the first step of the downhill search
+    as it is set: it changes no omega by more than DOWNHILL_FIRST_STEP, so it stays far
+    from the thetas that are refused there."""
+    best = np.array([3.0, 3.0])
+    monkeypatch.setattr("mera.lmm.SCORING_MAX_STEPS", 0)
+    monkeypatch.setattr("mera.lmm.NEWTON_MAX_STEPS", 0)
+    model = Bowl(best, steepness=np.array([60.0, 24.0]), refuse_above=10.0)
+    omega, _, failure = search(model, best - 2.0)
+    assert model.refused == 0
     assert failure is None
     np.testing.assert_allclose(omega, best, atol=1e-4)
 
@@ -614,12 +631,10 @@ def test_newtons_method_gives_way_where_it_cannot_measure_the_curvature(
     best = np.array([1.0, 1.0])
     start = np.array([2.0, 1.0])
     monkeypatch.setattr("mera.lmm.SCORING_MAX_STEPS", 0)
-    # refused from just above the start: the theta of an omega 5e-6 further on
-    just_above = float(np.sqrt(np.expm1(start[0] + 5e-6)))
+    # refused from just above the start: halfway to where Newton's method evaluates
+    just_above = float(np.sqrt(np.expm1(start[0] + NEWTON_DIFFERENCE / 2)))
     model = Bowl(best, steepness=np.array([60.0, 24.0]), refuse_above=just_above)
-    omega, _, failure = _search(
-        cast("Any", model), start, NO_LIMIT, ONE_RECORD_PER_LEVEL
-    )
+    omega, _, failure = search(model, start)
     assert model.refused > 0
     assert failure is None
     np.testing.assert_allclose(omega, best, atol=1e-6)
@@ -635,7 +650,7 @@ def test_a_search_that_ends_against_refused_thetas_is_an_error(
     monkeypatch.setattr("mera.lmm.SCORING_MAX_STEPS", 0)
     model = Bowl(best, steepness=np.array([60.0, 24.0]), refuse_above=4.0)
     with pytest.raises(ValueError, match="can no longer be evaluated") as raised:
-        _search(cast("Any", model), best - 0.4, NO_LIMIT, ONE_RECORD_PER_LEVEL)
+        search(model, best - 0.4)
     assert model.refused > 0
     assert "could not be evaluated, the last at [" in raised.value.__notes__[0]
     # the engine's own message is kept, as the cause of this error
@@ -650,7 +665,9 @@ def test_the_downhill_search_crosses_a_nearly_flat_valley(
     far from the minimum too. The downhill search took a first step in proportion to
     the slope, which lowered the criterion by so little that it stopped at once, and the
     slow search without the slope had to walk the whole way (150 evaluations for one
-    such fit). Its first step now has a set length.
+    such fit). It now stretches each omega by the curvature that Newton's method has
+    just measured there, which makes its first step about as long as the way to the
+    minimum.
 
     The bowl here is that shallow in its first omega, and the search starts 4 away from
     the minimum in it, too far for Newton's method.
@@ -658,9 +675,7 @@ def test_the_downhill_search_crosses_a_nearly_flat_valley(
     best = np.array([5.0, 3.0])
     monkeypatch.setattr("mera.lmm.SCORING_MAX_STEPS", 0)
     model = Bowl(best, steepness=np.array([1e-4, 50.0]), lowest=1000.0)
-    omega, n_evals, failure = _search(
-        cast("Any", model), best - [4.0, 0.0], NO_LIMIT, ONE_RECORD_PER_LEVEL
-    )
+    omega, n_evals, failure = search(model, best - [4.0, 0.0])
     assert failure is None
     assert model.calls_without_slope == 0
     np.testing.assert_allclose(omega, best, atol=1e-5)
@@ -689,9 +704,7 @@ def test_the_search_evaluates_no_theta_twice(
         monkeypatch.setattr(f"mera.lmm.{setting}", value)
     best = np.array([3.0, 3.0])
     model = Bowl(best, steepness=np.array([60.0, 24.0]))
-    _, n_evals, _ = _search(
-        cast("Any", model), best - 2.0, NO_LIMIT, ONE_RECORD_PER_LEVEL
-    )
+    _, n_evals, _ = search(model, best - 2.0)
     assert n_evals == len(model.tried)
     assert len({tuple(theta) for theta in model.tried}) == len(model.tried)
 
@@ -723,9 +736,7 @@ def test_the_search_stops_at_the_limit_on_evaluations(
     monkeypatch.setattr("mera.lmm.MAX_EVALUATIONS", limit)
     model = Bowl(best, steepness=np.array([60.0, 24.0]))
     start = best - 2.0
-    omega, n_evals, failure = _search(
-        cast("Any", model), start, NO_LIMIT, ONE_RECORD_PER_LEVEL
-    )
+    omega, n_evals, failure = search(model, start)
     assert n_evals == limit
     assert failure == "the maximum number of evaluations was reached"
     # no further from the minimum than the start
@@ -736,25 +747,9 @@ def test_the_search_does_not_jump_where_the_criterion_does_not_curve_upwards() -
     """Newton's method finds where the slope is zero, which is a minimum only if the
     criterion curves upwards there. A criterion that is the same everywhere does not:
     the jump is not calculated, and the search without the slope takes over."""
-
-    class Flat:
-        """Stands in for the engine's model, with a criterion that never changes."""
-
-        def __init__(self) -> None:
-            self.calls_without_slope = 0
-
-        def deviance_and_gradient(self, theta: list[float]) -> tuple[float, np.ndarray]:
-            return 1.0, np.zeros(len(theta))
-
-        def deviance(self, theta: list[float]) -> float:
-            self.calls_without_slope += 1
-            return 1.0
-
-    model = Flat()
     start = np.full(2, np.log(2.0))
-    omega, n_evals, failure = _search(
-        cast("Any", model), start, NO_LIMIT, ONE_RECORD_PER_LEVEL
-    )
+    model = Bowl(start, steepness=np.zeros(2), lowest=1.0)
+    omega, n_evals, failure = search(model, start)
     assert failure is None
     assert model.calls_without_slope > 0
     assert n_evals > model.calls_without_slope

@@ -43,12 +43,13 @@ import warnings
 from collections.abc import Callable, Generator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
+from functools import partial
 from typing import cast
 
 import numpy as np
 import numpy.typing as npt
 import pandas as pd
-from scipy.optimize import minimize
+from scipy.optimize import Bounds, minimize
 
 from mera import _lmm
 
@@ -85,16 +86,16 @@ NEWTON_SAME_HESSIAN = 1e-3
 # is then tried again. Its first step changes no omega by more than
 # DOWNHILL_FIRST_STEP, and the later ones are as long as what it has learnt about the
 # criterion by then suggests. It stops when a step lowers the criterion by less than
-# the fraction GRADIENT_SEARCH_FTOL of its value. A much smaller fraction would keep it
-# going until its steps changed the criterion by less than the rounding of the
-# arithmetic, where it cannot tell downhill from uphill and wastes evaluations finding
-# that out. Where the criterion is nearly flat, one step can lower it by that little
-# while the optimum is still far off. So stages 3 and 2 are repeated, up to
-# DOWNHILL_MAX_ROUNDS times, for as long as stage 3 still moves the search by more than
+# the fraction DOWNHILL_FTOL of its value. A much smaller fraction would keep it going
+# until its steps changed the criterion by less than the rounding of the arithmetic,
+# where it cannot tell downhill from uphill and wastes evaluations finding that out.
+# Where the criterion is nearly flat, one step can lower it by that little while the
+# optimum is still far off. So stages 3 and 2 are repeated, up to DOWNHILL_MAX_ROUNDS
+# times, for as long as a round of the two still moves the search by more than
 # NEWTON_TRUSTED_JUMP.
 DOWNHILL_FIRST_STEP = 0.5
 DOWNHILL_MAX_ROUNDS = 5
-GRADIENT_SEARCH_FTOL = 1e-9
+DOWNHILL_FTOL = 1e-9
 # Stage 4 is the last resort, if stage 2 cannot confirm the optimum then either: a
 # search that compares values of the criterion and needs no slope (scipy's COBYQA). It
 # starts with steps of FALLBACK_TR_RADIUS, shortens them as it closes in, and stops
@@ -341,9 +342,10 @@ def fit_lmm(
         y = np.asarray(y, dtype=float)
         if y.ndim != 1:
             raise ValueError(f"y must be one-dimensional, got shape {y.shape}")
-        # For each grouping factor: its distinct labels (the levels), and the code of
-        # each observation, which is the position of its label among the levels.
-        levels, codes = [], []
+        # For each grouping factor: its distinct labels (the levels), the code of each
+        # observation, which is the position of its label among the levels, and the
+        # number of observations of each level.
+        levels, codes, level_sizes = [], [], []
         for k, group in enumerate(groups):
             # A numpy masked array marks the observations that have no level in this
             # factor, as split_by_class makes them. in_factor is True for the others:
@@ -384,6 +386,9 @@ def fit_lmm(
                 )
             levels.append(level)
             codes.append(code)
+            # (bincount counts how often each code occurs: [1, 0, 1] gives [1, 2])
+            sizes = np.bincount(code_in_factor, minlength=level.size)
+            level_sizes.append(sizes.astype(float))
 
         # ---- 2. The fixed effects, and the engine ----
         # x is the fixed-effects matrix X: a row per observation and a column per fixed
@@ -493,31 +498,25 @@ def fit_lmm(
         # of times too long at theta = 0.2, and a search of millions of records leapt
         # to theta = 0 and to the limit, where its arithmetic failed.
         #
-        # level_sizes holds, for each factor, the number of records of each level.
-        level_sizes = [
-            np.bincount(code[code >= 0], minlength=level.size).astype(float)
-            for code, level in zip(codes, levels)
-        ]
-        records = np.array([sizes.mean() for sizes in level_sizes])  # m of each factor
-        omega_max = np.log1p(records * MAX_THETA**2)  # the limit on theta, as omegas
+        # Only _search deals in omega: it is given the theta to start from and returns
+        # the best one. For m it needs the number of records of each level
+        # (level_sizes, from section 1).
         if start is None:
-            omega_start = np.log1p(records)  # theta = 1, as lme4 starts
+            theta_start = np.ones(n_factors)  # as lme4 starts
         else:
             theta_start = np.asarray(start, dtype=float)
-            if theta_start.shape != (n_factors,):
-                raise ValueError(
-                    f"start needs one value of theta per grouping factor ({n_factors}), "
-                    f"got shape {theta_start.shape}"
-                )
-            in_range = (theta_start >= 0.0) & (theta_start <= MAX_THETA)
-            if not np.all(np.isfinite(theta_start) & in_range):
-                raise ValueError(
-                    f"start must be finite, not negative and at most {MAX_THETA:g}, "
-                    f"got {theta_start}"
-                )
-            omega_start = np.log1p(records * theta_start**2)
-        omega, n_evals, failure = _search(model, omega_start, omega_max, level_sizes)
-        theta = _theta_from(omega, records)
+        if theta_start.shape != (n_factors,):
+            raise ValueError(
+                f"start needs one value of theta per grouping factor ({n_factors}), "
+                f"got shape {theta_start.shape}"
+            )
+        in_range = (theta_start >= 0.0) & (theta_start <= MAX_THETA)
+        if not np.all(np.isfinite(theta_start) & in_range):
+            raise ValueError(
+                f"start must be finite, not negative and at most {MAX_THETA:g}, "
+                f"got {theta_start}"
+            )
+        theta, n_evals, failure = _search(model, theta_start, level_sizes)
         # A theta below SINGULAR_THETA is not told apart from none (lme4 draws the same
         # line for a singular fit).
         theta[theta < SINGULAR_THETA] = 0.0
@@ -689,19 +688,23 @@ class _OutOfEvaluationsError(Exception):
 
 
 # What the stages of the search are given to evaluate the criterion with. Both take
-# omega, and return None where the engine cannot evaluate the criterion.
-# _Slope returns the criterion and its slope in each omega, and _Value the criterion.
+# omega. _Slope returns the criterion and its slope in each omega, or None where the
+# engine cannot evaluate the criterion. _Value returns the criterion alone, or a value
+# worse than any found so far where it cannot be evaluated.
 _Slope = Callable[[np.ndarray], tuple[float, np.ndarray] | None]
-_Value = Callable[[np.ndarray], float | None]
+_Value = Callable[[np.ndarray], float]
 
 
 def _search(
     model: _lmm.CrossedModel,
-    omega_start: np.ndarray,
-    omega_max: np.ndarray,
+    theta_start: np.ndarray,
     level_sizes: Sequence[np.ndarray],
 ) -> tuple[np.ndarray, int, str | None]:
-    """Searches for the omega with the smallest criterion.
+    """Searches for the theta with the smallest criterion.
+
+    The search is over omega = log(1 + m theta^2) for each grouping factor, where m is
+    the mean number of records of its levels (see section 3 of fit_lmm). Everything
+    inside this function and the stages is in terms of omega.
 
     The search has up to four stages, whose settings are at the top of this file. The
     first steps towards the optimum from wherever it starts, and the second jumps to it
@@ -719,18 +722,15 @@ def _search(
     ----------
     model : _lmm.CrossedModel
         The engine's model, which evaluates the criterion and its gradient.
-    omega_start : np.ndarray
-        Where to start: ``log(1 + m theta^2)`` for each grouping factor, where ``m`` is
-        the mean number of records of its levels.
-    omega_max : np.ndarray
-        The upper limit of each omega. The lower limit is 0, where theta is 0.
+    theta_start : np.ndarray
+        Where to start: a theta for each grouping factor, from 0 to MAX_THETA.
     level_sizes : sequence of np.ndarray
         For each grouping factor, the number of records of each of its levels.
 
     Returns
     -------
-    omega : np.ndarray
-        The best omega found.
+    theta : np.ndarray
+        The best theta found.
     n_evals : int
         The number of evaluations of the criterion, with or without its gradient.
     failure : str or None
@@ -744,7 +744,11 @@ def _search(
     RuntimeError
         If the engine cannot evaluate the criterion where the search starts.
     """
-    records = np.array([sizes.mean() for sizes in level_sizes])
+    records = np.array([sizes.mean() for sizes in level_sizes])  # m of each factor
+    omega_start = _omega_from(theta_start, records)
+    # The upper limit of each omega: that of theta, as an omega. The lower limit is 0,
+    # where theta is 0.
+    omega_max = _omega_from(MAX_THETA, records)
     # Every theta at which the criterion was asked for, and the criterion there (None
     # where the engine refused). Its length is the number of evaluations.
     tried: list[tuple[np.ndarray, float | None]] = []
@@ -812,37 +816,6 @@ def _search(
         known[key] = (value, gradient)
         return value, gradient
 
-    def slope(omega: np.ndarray) -> tuple[float, np.ndarray] | None:
-        """The criterion at omega and its slope in each omega: see ``evaluate``.
-
-        Parameters
-        ----------
-        omega : np.ndarray
-            ``log(1 + m theta^2)`` for each grouping factor.
-
-        Returns
-        -------
-        tuple of float and np.ndarray, or None
-            The criterion and its slope, or None where it cannot be evaluated.
-        """
-        return evaluate(omega, with_slope=True)
-
-    def value(omega: np.ndarray) -> float | None:
-        """The criterion at omega: see ``evaluate``.
-
-        Parameters
-        ----------
-        omega : np.ndarray
-            ``log(1 + m theta^2)`` for each grouping factor.
-
-        Returns
-        -------
-        float or None
-            The criterion, or None where it cannot be evaluated.
-        """
-        result = evaluate(omega, with_slope=False)
-        return None if result is None else result[0]
-
     def worse_than_any() -> float:
         """A value for an omega at which the criterion cannot be evaluated.
 
@@ -855,9 +828,29 @@ def _search(
         found = [criterion for _, criterion in tried if criterion is not None]
         return max(found) + max(max(found) - min(found), 1.0)
 
+    # (partial fixes an argument of a function: slope(omega) is evaluate(omega, True))
+    slope = partial(evaluate, with_slope=True)
+
+    def value(omega: np.ndarray) -> float:
+        """The criterion alone at omega, for stage 4: see ``evaluate``.
+
+        Parameters
+        ----------
+        omega : np.ndarray
+            ``log(1 + m theta^2)`` for each grouping factor.
+
+        Returns
+        -------
+        float
+            The criterion, or a value worse than any found so far where it cannot be
+            evaluated.
+        """
+        result = evaluate(omega, with_slope=False)
+        return worse_than_any() if result is None else result[0]
+
     try:
         # ---- Stage 1: scoring steps ----
-        omega = _scoring_steps(slope, omega_start, omega_max, level_sizes)
+        omega = _scoring_steps(slope, omega_start, omega_max, records, level_sizes)
         # ---- Stage 2: Newton's method ----
         omega, confirmed, curvatures = _newton(slope, omega, omega_max)
         # ---- Stage 3: downhill along the slope, then Newton's method again ----
@@ -876,7 +869,7 @@ def _search(
         if not confirmed:
             # ---- Stage 4: without the slope ----
             n_before = len(tried)
-            omega, failure = _without_slope(value, worse_than_any, omega, omega_max)
+            omega, failure = _without_slope(value, omega, omega_max)
             # If this last search met a theta that cannot be evaluated, it ended among
             # thetas where the arithmetic has run out of digits, and the criterion
             # there is not to be relied on: nothing confirms the theta that it returns.
@@ -894,20 +887,22 @@ def _search(
                 f"{', '.join(map(str, np.flatnonzero(at_limit)))}: {NO_RESIDUAL_LEFT}"
             )
     except _OutOfEvaluationsError:
-        return best[1], len(tried), "the maximum number of evaluations was reached"
+        failure = "the maximum number of evaluations was reached"
+        return _theta_from(best[1], records), len(tried), failure
     except (ValueError, RuntimeError) as error:
         # The thetas that the search tried say how it came to fail, which matters most
         # for data that only the person reporting the error can see.
         if tried:
             error.add_note(_note_of(tried))
         raise
-    return omega, len(tried), failure
+    return _theta_from(omega, records), len(tried), failure
 
 
 def _scoring_steps(
     slope: _Slope,
     omega: np.ndarray,
     omega_max: np.ndarray,
+    records: np.ndarray,
     level_sizes: Sequence[np.ndarray],
 ) -> np.ndarray:
     """Stage 1 of the search: steps towards the optimum from wherever the search starts.
@@ -938,6 +933,8 @@ def _scoring_steps(
         Where to start.
     omega_max : np.ndarray
         The upper limit of each omega.
+    records : np.ndarray
+        ``m`` for each grouping factor: the mean number of records of its levels.
     level_sizes : sequence of np.ndarray
         For each grouping factor, the number of records of each of its levels.
 
@@ -946,15 +943,18 @@ def _scoring_steps(
     np.ndarray
         The omega where the steps stopped.
     """
-    records = np.array([sizes.mean() for sizes in level_sizes])
     # (the search starts here, where a failure of the engine is raised, so not None)
     value, gradient = cast("tuple[float, np.ndarray]", slope(omega))
     for _ in range(SCORING_MAX_STEPS):
         theta2 = np.expm1(omega) / records
         # back to the slope in theta^2: d theta^2 / d omega = exp(omega) / m
         slope_in_theta2 = gradient * records / np.exp(omega)
+        # the sum over the levels of 1 / (theta^2 + 1 / m)^2, with each level's own m
         information = np.array(
-            [np.sum((t2 + 1.0 / sizes) ** -2) for t2, sizes in zip(theta2, level_sizes)]
+            [
+                np.sum(1.0 / np.square(t2 + 1.0 / sizes))
+                for t2, sizes in zip(theta2, level_sizes)
+            ]
         )
         # (a step below theta = 0 stops there)
         stepped = np.maximum(theta2 - slope_in_theta2 / information, 0.0)
@@ -1160,10 +1160,10 @@ def _downhill(
         start,
         jac=True,  # the function returns the gradient as well as the value
         method="L-BFGS-B",
-        bounds=list(zip(np.zeros(omega.size), omega_max * stretch)),
+        bounds=Bounds(0.0, omega_max * stretch),
         # gtol is a second stopping rule, on the size of the slope. It is switched off,
         # because the slope has no natural scale: it grows with the data.
-        options={"ftol": GRADIENT_SEARCH_FTOL, "gtol": 0.0},
+        options={"ftol": DOWNHILL_FTOL, "gtol": 0.0},
     )
     # Where it ended, back in terms of omega. (If it did not move, that is where it
     # started, exactly. Otherwise it is an omega that `stretched` asked for, computed
@@ -1174,19 +1174,15 @@ def _downhill(
 
 
 def _without_slope(
-    value: _Value,
-    worse_than_any: Callable[[], float],
-    omega: np.ndarray,
-    omega_max: np.ndarray,
+    value: _Value, omega: np.ndarray, omega_max: np.ndarray
 ) -> tuple[np.ndarray, str | None]:
     """Stage 4 of the search: compares values of the criterion, without its slope (COBYQA).
 
     Parameters
     ----------
     value : callable
-        Returns the criterion at an omega, or None.
-    worse_than_any : callable
-        Returns the value to give an omega at which the criterion cannot be evaluated.
+        Returns the criterion at an omega, or a value worse than any found so far where
+        it cannot be evaluated.
     omega : np.ndarray
         Where the search stands.
     omega_max : np.ndarray
@@ -1199,28 +1195,11 @@ def _without_slope(
     failure : str or None
         Why it stopped without converging, None if it converged.
     """
-
-    def criterion(omega: np.ndarray) -> float:
-        """The criterion at omega, or a value worse than any where there is none.
-
-        Parameters
-        ----------
-        omega : np.ndarray
-            ``log(1 + m theta^2)`` for each grouping factor.
-
-        Returns
-        -------
-        float
-            The criterion.
-        """
-        found = value(omega)
-        return worse_than_any() if found is None else found
-
     result = minimize(
-        criterion,
+        value,
         omega,
         method="COBYQA",
-        bounds=list(zip(np.zeros(omega.size), omega_max)),
+        bounds=Bounds(0.0, omega_max),
         options={
             "initial_tr_radius": FALLBACK_TR_RADIUS,
             "final_tr_radius": FINAL_TR_RADIUS,
@@ -1261,6 +1240,25 @@ def _note_of(tried: Sequence[tuple[np.ndarray, float | None]]) -> str:
             f"at {refused[-1]}"
         )
     return note
+
+
+def _omega_from(theta: npt.ArrayLike, records: np.ndarray) -> np.ndarray:
+    """Converts theta to the optimiser's variables.
+
+    Parameters
+    ----------
+    theta : array-like
+        ``theta`` for each grouping factor, or one value for all of them.
+    records : np.ndarray
+        ``m`` for each grouping factor: the mean number of records of its levels.
+
+    Returns
+    -------
+    np.ndarray
+        ``log(1 + m theta^2)`` for each grouping factor.
+    """
+    # log1p(x) is log(1 + x), computed accurately for small x.
+    return np.log1p(records * np.square(theta))
 
 
 def _theta_from(omega: np.ndarray, records: np.ndarray) -> np.ndarray:

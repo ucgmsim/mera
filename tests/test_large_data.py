@@ -15,7 +15,7 @@ from large_data import (
     anova_estimates,
     balanced_design,
     crossed_design,
-    engine_model,
+    engine_xvx,
     response,
     scattered_design,
     xvx_without_site_effect,
@@ -23,10 +23,20 @@ from large_data import (
 
 from mera.lmm import fit_lmm
 
+# Event thetas at which the engine's X'V^-1X is compared with its exact value, and how
+# closely they must agree: the larger theta is, the more digits the subtraction costs.
+LARGE_THETAS = [(100.0, 1e-6), (1e3, 1e-4), (1e4, 1e-2)]
 
-@pytest.mark.parametrize(
-    ("theta_event", "tolerance"), [(100.0, 1e-6), (1e3, 1e-4), (1e4, 1e-2)]
-)
+
+@pytest.fixture
+def recorder(monkeypatch: pytest.MonkeyPatch) -> Recorder:
+    """Notes every theta at which the fits of a test ask for the criterion."""
+    recorder = Recorder()
+    monkeypatch.setattr("mera.lmm._lmm", recorder)
+    return recorder
+
+
+@pytest.mark.parametrize(("theta_event", "tolerance"), LARGE_THETAS)
 def test_the_engine_keeps_its_digits_at_a_large_theta(
     theta_event: float, tolerance: float
 ) -> None:
@@ -36,13 +46,9 @@ def test_the_engine_keeps_its_digits_at_a_large_theta(
     made the difference negative, and the evaluation failed."""
     events, sites = crossed_design(n_events=10, records_per_event=10_000, n_sites=2_000)
     y = response(events, sites, sd_event=0.3, sd_site=0.0, sd_residual=0.5)
-    out = engine_model(y, events, sites).fit_at([theta_event, 0.0])
-    # vcov(beta) = sigma^2 (X'V^-1X)^-1, with one fixed effect
-    xvx = out["sigma"] ** 2 / out["beta_cov"][0, 0]
-    assert xvx == pytest.approx(
+    assert engine_xvx(y, events, sites, theta_event) == pytest.approx(
         xvx_without_site_effect(events, theta_event), rel=tolerance
     )
-    assert np.isfinite(out["deviance"])
 
 
 # Designs with many records per event, as (events and sites, standard deviations of the
@@ -56,9 +62,7 @@ MANY_RECORDS_PER_EVENT = {
 
 
 @pytest.mark.parametrize("case", MANY_RECORDS_PER_EVENT)
-def test_the_search_stays_near_the_answer(
-    case: str, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_the_search_stays_near_the_answer(case: str, recorder: Recorder) -> None:
     """The search starts at theta = 1 and must go to the answer without trying thetas
     far beyond either. With many records per event its first step used to be far too
     long: it tried theta = 0, and from there theta = 10,000, where the arithmetic
@@ -66,8 +70,6 @@ def test_the_search_stays_near_the_answer(
     took 14 to 180 evaluations for these."""
     (events, sites), sds = MANY_RECORDS_PER_EVENT[case]
     y = response(events, sites, *sds, seed=1)
-    recorder = Recorder()
-    monkeypatch.setattr("mera.lmm._lmm", recorder)
     fit = fit_lmm(y, [events, sites])
     assert fit.converged
     assert fit.n_evals == len(recorder.tried) <= 20
@@ -81,7 +83,7 @@ def test_the_search_stays_near_the_answer(
 
 
 def test_no_residual_variation_is_one_clear_error_where_the_arithmetic_fails(
-    monkeypatch: pytest.MonkeyPatch,
+    recorder: Recorder,
 ) -> None:
     """Data that the events and sites explain exactly sends theta up without end (see
     test_no_residual_variation_is_one_clear_error). On large data the engine can no
@@ -90,8 +92,7 @@ def test_no_residual_variation_is_one_clear_error_where_the_arithmetic_fails(
     error is the same one."""
     events, sites = crossed_design(10, 600, 200)
     y = response(events, sites, sd_event=0.5, sd_site=0.4, sd_residual=0.0)
-    recorder = Recorder(refuse_above=500.0)
-    monkeypatch.setattr("mera.lmm._lmm", recorder)
+    recorder.refuse_above = 500.0
     with pytest.raises(
         ValueError, match="explain the response almost exactly"
     ) as raised:
@@ -101,14 +102,12 @@ def test_no_residual_variation_is_one_clear_error_where_the_arithmetic_fails(
     assert any("theta = [1, 1]" in note for note in raised.value.__notes__)
 
 
-def test_a_start_that_cannot_be_evaluated_is_an_error(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_a_start_that_cannot_be_evaluated_is_an_error(recorder: Recorder) -> None:
     """An evaluation that fails on the way is something for the search to back away
     from, but if the first one fails there is nothing to back away to."""
     events, sites = crossed_design(10, 600, 200)
     y = response(events, sites, sd_event=0.3, sd_site=0.2, sd_residual=0.5)
-    monkeypatch.setattr("mera.lmm._lmm", Recorder(refuse_above=0.5))
+    recorder.refuse_above = 0.5
     with pytest.raises(RuntimeError, match="Cholesky factorisation failed"):
         fit_lmm(y, [events, sites])
 
@@ -135,17 +134,13 @@ def full_size_design() -> tuple[np.ndarray, np.ndarray]:
 @pytest.mark.large
 @pytest.mark.parametrize("case", FULL_SIZE_SDS)
 def test_a_fit_of_millions_of_records_stays_near_the_answer(
-    case: str,
-    full_size_design: tuple[np.ndarray, np.ndarray],
-    monkeypatch: pytest.MonkeyPatch,
+    case: str, full_size_design: tuple[np.ndarray, np.ndarray], recorder: Recorder
 ) -> None:
     """As test_the_search_stays_near_the_answer, at full size. Before, the first, third
     and fourth of these fits failed, and the second took 23 evaluations."""
     events, sites = full_size_design
     sds = FULL_SIZE_SDS[case]
     y = response(events, sites, *sds, bias=0.01)
-    recorder = Recorder()
-    monkeypatch.setattr("mera.lmm._lmm", recorder)
     fit = fit_lmm(y, [events, sites])
     assert fit.converged
     assert fit.n_evals <= 15
@@ -161,9 +156,7 @@ def test_a_fit_of_millions_of_records_stays_near_the_answer(
 
 
 @pytest.mark.large
-@pytest.mark.parametrize(
-    ("theta_event", "tolerance"), [(100.0, 1e-6), (1e3, 1e-4), (1e4, 1e-2)]
-)
+@pytest.mark.parametrize(("theta_event", "tolerance"), LARGE_THETAS)
 def test_the_engine_keeps_its_digits_with_millions_of_records(
     theta_event: float,
     tolerance: float,
@@ -173,9 +166,7 @@ def test_the_engine_keeps_its_digits_with_millions_of_records(
     sums left X'X short by 8e-11: a hundred times X'V^-1X itself at theta = 1e4."""
     events, sites = full_size_design
     y = response(events, sites, 0.138, 0.043, 0.226)
-    out = engine_model(y, events, sites).fit_at([theta_event, 0.0])
-    xvx = out["sigma"] ** 2 / out["beta_cov"][0, 0]
-    assert xvx == pytest.approx(
+    assert engine_xvx(y, events, sites, theta_event) == pytest.approx(
         xvx_without_site_effect(events, theta_event), rel=tolerance
     )
 

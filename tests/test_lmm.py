@@ -421,9 +421,14 @@ def test_a_covariate_with_a_large_mean_costs_no_precision(offset: float) -> None
     assert moved.sigma == pytest.approx(base.sigma, abs=1e-7)
     np.testing.assert_allclose(moved.beta[1:], base.beta[1:], atol=1e-7)
     np.testing.assert_allclose(moved.beta_se[1:], base.beta_se[1:], atol=1e-7)
-    # the intercept is now the mean where both covariates are zero, far from the data
-    expected_intercept = base.beta[0] - offset * base.beta[1:].sum()
-    assert moved.beta[0] == pytest.approx(expected_intercept, rel=1e-7)
+    # The intercept is now the mean where both covariates are zero, far from the data:
+    # that of `base`, less `offset` times the slopes. Taking the slopes from the same
+    # fit as the intercept compares what the two fits say about the data. (With the
+    # slopes of `base`, their last digits, multiplied by a million, decided the
+    # comparison, and it failed on one platform for rounding alone.)
+    assert moved.beta[0] + offset * moved.beta[1:].sum() == pytest.approx(
+        base.beta[0], abs=1e-6
+    )
     np.testing.assert_allclose(moved.fitted, base.fitted, atol=1e-6)
 
 

@@ -317,13 +317,18 @@ def fit_lmm(
     ``docs/adding_models.md`` has more advice on covariates, and on comparing models
     with and without one.
 
-    The arithmetic does lose precision when a random-effect standard deviation is
-    hundreds of times larger than the residual standard deviation: at a thousand times,
-    ``theta`` is good to about eight digits, and at three thousand times to about seven.
-    Ground-motion residuals are nowhere near that, and beyond ten thousand times a fit
-    is refused (see Raises). The same loss of precision happens when the mean of ``y``
-    is far from zero and no fixed effect can absorb it (with neither an intercept nor
-    covariates, say), because the random effects then have to account for it.
+    The arithmetic does lose precision when a random-effect standard deviation is far
+    larger than the residual standard deviation, and the more so the more records each
+    level has: what counts is the number of records per level times ``theta`` squared.
+    With 100 records per level, ``theta`` is good to about ten digits at 300 times the
+    residual standard deviation, and to about eight at 3,000 times. With 10,000 records
+    per level, it is good to about seven digits at 30 times, to six at 300 times, and
+    to only two at 3,000 times, where the search also takes many more evaluations.
+    Ground-motion residuals are nowhere near any of that (their ``theta`` is seldom
+    above 2), and beyond ten thousand times a fit is refused (see Raises). The same loss
+    of precision happens when the mean of ``y`` is far from zero and no fixed effect
+    can absorb it (with neither an intercept nor covariates, say), because the random
+    effects then have to account for it.
 
     Examples
     --------

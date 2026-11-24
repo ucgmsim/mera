@@ -426,7 +426,7 @@ enough. A search that only compares values takes 50 or more to pin θ down as cl
 evaluations on the example data.) The walkthrough script keeps to that kind of search
 (`find_theta`), because it is shorter to write down, and it arrives at the same θ.
 
-Six details matter.
+Seven details matter.
 
 **The starting point** is θ = 1 for each factor, as in lme4.
 
@@ -488,7 +488,8 @@ subtracting two numbers. At a very large θ, on data with many records per event
 agree in their first twelve digits or more, and too few digits are left. The engine then
 reports an error instead of a wrong number. The search treats such a θ as worse than any
 other, and goes on from the points it has. Only if the search starts there, or ends up
-pressed against such points, is the fit given up (see the end of this section). The
+pressed against such points, is the fit given up. (The limit on θ at the end of this
+section keeps the search away from such θ in the first place.) The
 sums over all records in section 6 are accumulated together with their rounding errors,
 so that they are good to the last digit however many records there are: with plain sums
 the subtraction lost its digits at a θ a hundred times smaller.
@@ -515,11 +516,19 @@ The tests check the formula against the change of d between two nearby values of
 (`test_rust_gradient_matches_differences_of_the_criterion` in `tests/test_criterion.py`).
 
 If the search runs out of evaluations before it converges, `run_mera` warns and names the
-IM. If it ends at the largest θ allowed (ten thousand), or pressed against θ that
-cannot be evaluated, the model explains the data almost exactly, as it does for
-synthetic data made without noise: nothing is then left to estimate the residual
-standard deviation from, and the fit is refused with an error that says so. An error
-raised during the search lists the θ that it tried.
+IM.
+
+**The largest θ.** The search goes no further than θ = 10,000, or than mθ² of a
+thousand million if that comes first (ω of 20.7): θ = 3,162 for a factor with 100
+records per level, and θ = 316 with 10,000. The second limit is where the subtraction
+of step 5 has used up nine of the sixteen digits of the arithmetic. Up to there θ still
+comes out right to five digits or more. Ten times further on, some fits were wrong in
+their second digit while reporting that they had converged. A search that ends at the
+limit, or pressed against θ that cannot be evaluated, is refused with an error that says
+so: the model then explains the data almost exactly, as it does for synthetic data made
+without noise, and nothing is left to estimate the residual standard deviation from.
+Ground-motion residuals have θ of 2 or less. An error raised during the search lists the
+θ that it tried.
 
 ## 8. The results at the best θ
 

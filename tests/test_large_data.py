@@ -112,6 +112,48 @@ def test_a_start_that_cannot_be_evaluated_is_an_error(recorder: Recorder) -> Non
         fit_lmm(y, [events, sites])
 
 
+def test_a_theta_beyond_what_the_arithmetic_can_resolve_is_refused() -> None:
+    """The engine's arithmetic loses digits as the number of records per level times
+    theta squared grows. With 5,000 records per event, event terms 1,500 times the
+    residuals put it at ten thousand million, where a fit came back as converged with a
+    theta that was wrong in its third digit. The search now goes no further than a
+    thousand million, a theta of 447 here, and a fit that ends there is refused."""
+    events, sites = crossed_design(20, 5_000, 1_000)
+    y = response(events, sites, sd_event=1500.0, sd_site=0.2, sd_residual=1.0)
+    with pytest.raises(
+        ValueError, match="explain the response almost exactly"
+    ) as raised:
+        fit_lmm(y, [events, sites])
+    assert "the limit of the search for grouping factor 0 (447.2)" in str(raised.value)
+
+
+def test_a_fit_just_inside_the_limit_is_still_accurate() -> None:
+    """The limit is set where theta is still good to about six digits. Here the number
+    of records per level times theta squared is 250 million, a quarter of the limit,
+    and where every site records every event the answer has a formula to compare
+    with (see test_matches_anova_on_a_balanced_design)."""
+    n_events, n_sites = 100, 1_000
+    y, events, sites = balanced_design(n_events, n_sites, sd_event=500.0, sd_site=0.5)
+    theta, sigma = anova_estimates(y, n_events, n_sites)
+    fit = fit_lmm(y, [events, sites])
+    assert fit.converged
+    assert n_sites * fit.theta[0] ** 2 == pytest.approx(2.5e8, rel=0.5)
+    np.testing.assert_allclose(fit.theta, theta, rtol=1e-5)
+    assert fit.sigma == pytest.approx(sigma, rel=1e-6)
+
+
+def test_a_start_beyond_the_limit_of_its_factor_begins_at_the_limit() -> None:
+    """The limit on theta depends on the records per level, which a caller need not
+    know: a start of 5,000 is allowed for any factor, and is taken as 447 for one with
+    5,000 records per level. The answer does not depend on it."""
+    events, sites = crossed_design(20, 5_000, 1_000)
+    y = response(events, sites, sd_event=0.3, sd_site=0.2, sd_residual=0.5)
+    usual = fit_lmm(y, [events, sites])
+    fit = fit_lmm(y, [events, sites], start=(5000.0, 1.0))
+    assert fit.converged
+    np.testing.assert_allclose(fit.theta, usual.theta, rtol=1e-6)
+
+
 # ---- Fits of the size that failed: run with `uv run pytest -m large` ----
 # 550 events, 104,258 sites and 6,807,846 records, the shape of the set whose fit
 # failed. The standard deviations of the first two cases are those fitted to it for

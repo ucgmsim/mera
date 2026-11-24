@@ -111,20 +111,30 @@ FINAL_TR_RADIUS = 1e-8
 # larger, or stage 4 could not tell such a theta from zero.)
 SINGULAR_THETA = 1e-4
 # The search gives up, and fit_lmm warns, after this many evaluations of the criterion.
-# A fit normally takes about 10.
+# A fit normally takes about 8.
 MAX_EVALUATIONS = 1000
 # The largest theta that the search considers: a random-effect standard deviation ten
 # thousand times that of the residuals. A search that ends there is refused, because it
 # was still going up: the model explains the response almost exactly, as it does for
 # synthetic data made without noise. Nothing is then left to estimate the residual
-# standard deviation from, and theta would grow until the arithmetic failed. (Towards
-# the limit the arithmetic loses digits: see the notes of fit_lmm.)
+# standard deviation from, and theta would grow until the arithmetic failed.
 MAX_THETA = 1e4
+# The largest omega that the search considers, which is a lower limit on theta than
+# MAX_THETA for a factor whose levels have more than ten records. The engine finds some
+# of its numbers as the difference of two that agree in their first log10(1 + m theta^2)
+# digits, and exp(omega) is 1 + m theta^2: at this omega, nine of the sixteen digits of
+# its arithmetic are gone. Against the exact answers for balanced designs, theta was
+# then still good to five digits with 30 events and to six or more with 100. Ten times
+# further on it was wrong in its second digit for some designs, in fits reported as
+# converged. With 10,000 records per level the limit is a theta of 316, a hundred times
+# anything in ground-motion residuals.
+MAX_OMEGA = float(np.log(1e9))
 # The end of the message of a fit that is refused for that reason.
 NO_RESIDUAL_LEFT = (
     "the grouping factors and fixed effects explain the response almost exactly, which "
     "leaves too little residual variation to fit the model (synthetic data made without "
-    "noise does this)"
+    "noise does this, and so does a response far from zero in a model with no "
+    "intercept)"
 )
 
 
@@ -241,7 +251,8 @@ def fit_lmm(
     start : array-like, optional
         Where the search for ``theta`` starts: one value per grouping factor. The
         default is 1 for every factor, as in lme4. See the notes for what it is good
-        for.
+        for. (A value beyond the limit of the search for its factor is taken as that
+        limit: see the notes on precision.)
 
     Returns
     -------
@@ -257,13 +268,13 @@ def fit_lmm(
         refuses), if the fixed effects are collinear (one is an exact combination of
         the others, as a covariate and the same covariate plus a constant are when there
         is an intercept), or if ``start`` is not one finite, non-negative value per
-        grouping factor, none above the limit of the search.
+        grouping factor, none above ten thousand.
 
         Also if the model explains the response exactly, or almost, as it does for
         synthetic data made without noise. No residual is then left to estimate
-        ``sigma`` from, and ``theta`` grows until it meets the limit of the search
-        (``MAX_THETA``, ten thousand), or until the engine can no longer evaluate the
-        criterion. The message says so.
+        ``sigma`` from, and ``theta`` grows until it meets the limit of the search (see
+        the notes on precision), or until the engine can no longer evaluate the
+        criterion. The message says so, and names the limit.
     RuntimeError
         If a matrix factorisation fails in the engine at the ``theta`` where the search
         starts. This is not expected for inputs that pass the checks above. (At a very
@@ -317,18 +328,24 @@ def fit_lmm(
     ``docs/adding_models.md`` has more advice on covariates, and on comparing models
     with and without one.
 
-    The arithmetic does lose precision when a random-effect standard deviation is far
+    The arithmetic loses precision when a random-effect standard deviation is far
     larger than the residual standard deviation, and the more so the more records each
     level has: what counts is the number of records per level times ``theta`` squared.
-    With 100 records per level, ``theta`` is good to about ten digits at 300 times the
-    residual standard deviation, and to about eight at 3,000 times. With 10,000 records
-    per level, it is good to about seven digits at 30 times, to six at 300 times, and
-    to only two at 3,000 times, where the search also takes many more evaluations.
-    Ground-motion residuals are nowhere near any of that (their ``theta`` is seldom
-    above 2), and beyond ten thousand times a fit is refused (see Raises). The same loss
-    of precision happens when the mean of ``y`` is far from zero and no fixed effect
+    The search therefore goes no further than a thousand million for that product
+    (``MAX_OMEGA``), or than a ``theta`` of ten thousand (``MAX_THETA``) if that comes
+    first, and a fit that ends there is refused (see Raises). With 100 records per level
+    the limit is a ``theta`` of 3,162, and with 10,000 records per level it is 316.
+    Ground-motion residuals are nowhere near it: their ``theta`` is seldom above 2.
+
+    Up to the limit the fit is still accurate. Against the exact answers for balanced
+    designs, ``theta`` at the limit was good to five digits with 30 events and to six or
+    more with 100 or more, and at a tenth of that product to six digits and to seven or
+    more. A fit takes more evaluations there, up to about 40.
+
+    ``theta`` is also large when the mean of ``y`` is far from zero and no fixed effect
     can absorb it (with neither an intercept nor covariates, say), because the random
-    effects then have to account for it.
+    effects then have to account for it. Such a fit loses precision in the same way,
+    and is refused in the same way if it meets the limit.
 
     Examples
     --------
@@ -732,7 +749,8 @@ def _search(
     model : _lmm.CrossedModel
         The engine's model, which evaluates the criterion and its gradient.
     theta_start : np.ndarray
-        Where to start: a theta for each grouping factor, from 0 to MAX_THETA.
+        Where to start: a theta for each grouping factor, from 0 to MAX_THETA. One
+        beyond the limit of the search for its factor is taken as that limit.
     level_sizes : sequence of np.ndarray
         For each grouping factor, the number of records of each of its levels.
 
@@ -754,10 +772,11 @@ def _search(
         If the engine cannot evaluate the criterion where the search starts.
     """
     records = np.array([sizes.mean() for sizes in level_sizes])  # m of each factor
-    omega_start = _omega_from(theta_start, records)
-    # The upper limit of each omega: that of theta, as an omega. The lower limit is 0,
-    # where theta is 0.
-    omega_max = _omega_from(MAX_THETA, records)
+    # The upper limit of each omega: that of theta, as an omega, or MAX_OMEGA if that
+    # is lower. The lower limit is 0, where theta is 0.
+    omega_max = np.minimum(_omega_from(MAX_THETA, records), MAX_OMEGA)
+    # (a start beyond the limit of its factor begins at the limit)
+    omega_start = np.minimum(_omega_from(theta_start, records), omega_max)
     # Every theta at which the criterion was asked for, and the criterion there (None
     # where the engine refused). Its length is the number of evaluations.
     tried: list[tuple[np.ndarray, float | None]] = []
@@ -891,9 +910,12 @@ def _search(
         # MAX_THETA. (It ends within rounding of the limit, hence the small allowance.)
         at_limit = omega >= omega_max - 1e-4
         if np.any(at_limit):
+            # each such factor, with the theta that is its limit
+            limits = _theta_from(omega_max, records)
+            factors = [f"{k} ({limits[k]:.4g})" for k in np.flatnonzero(at_limit)]
             raise ValueError(
-                f"theta reached its limit of {MAX_THETA:g} for grouping factor "
-                f"{', '.join(map(str, np.flatnonzero(at_limit)))}: {NO_RESIDUAL_LEFT}"
+                "theta reached the limit of the search for grouping factor "
+                f"{', '.join(factors)}: {NO_RESIDUAL_LEFT}"
             )
     except _OutOfEvaluationsError:
         failure = "the maximum number of evaluations was reached"

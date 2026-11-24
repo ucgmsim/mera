@@ -54,10 +54,9 @@ likelihood (REML) method of the R package [lme4](https://github.com/lme4/lme4)
   with a derivative-free trust-region method. MERA uses the gradient of the criterion,
   which its numerical core computes exactly: a few Fisher scoring steps, then Newton's
   method to finish and confirm the optimum, with a quasi-Newton search (L-BFGS-B) and a
-  derivative-free trust-region method (COBYQA) kept as fallbacks. A fit takes about ten
-  evaluations of the criterion and
-  its gradient, where lme4's default search takes 30 to 40 of the criterion on the
-  example data.
+  derivative-free trust-region method (COBYQA) kept as fallbacks. A fit takes about
+  eight evaluations of the criterion and its gradient, where lme4's default search takes
+  30 to 40 of the criterion on the example data.
 - **Validation.** It was validated against lme4 2.0.6. The variance components, bias,
   random effects (BLUPs, or conditional modes) and their conditional standard deviations
   agree to within lme4's own convergence tolerance. MERA's REML optimum was at least as

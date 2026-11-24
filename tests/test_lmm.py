@@ -267,7 +267,7 @@ def test_a_start_at_the_optimum_saves_evaluations(
     example_residuals: pd.DataFrame,
 ) -> None:
     """A search that starts from the theta of an earlier fit of the same data ends at
-    the same optimum, in fewer evaluations (3 against 10 here). A start that is only
+    the same optimum, in fewer evaluations (3 against 8 here). A start that is only
     near the optimum, as for refits of similar data, saves one: see fit_lmm's notes."""
     y, groups = fit_inputs(example_residuals, "PGA", True)
     cold = fit_lmm(y, groups)
@@ -474,12 +474,12 @@ def test_the_search_uses_the_gradient_and_needs_few_evaluations(
     example_residuals: pd.DataFrame,
 ) -> None:
     """The search takes its steps from the slope of the criterion, which takes far
-    fewer evaluations than a search that only compares values of it (10 against about
+    fewer evaluations than a search that only compares values of it (8 against about
     50 here). test_matches_lme4 checks where this fit ends."""
     y, groups = fit_inputs(example_residuals, "PGA", True)
     fit = fit_lmm(y, groups)
     assert fit.converged
-    assert fit.n_evals <= 15
+    assert fit.n_evals <= 8
 
 
 @pytest.mark.parametrize(

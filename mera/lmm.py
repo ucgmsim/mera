@@ -26,8 +26,8 @@ Software* 67(1)), and has four steps:
    The criterion measures how well a ``theta`` fits the data, smaller being better.
 3. Search for the ``theta`` with the smallest criterion. The engine also returns the
    slope of the criterion (its gradient), which tells the search which way to go and
-   how far, so that it needs about ten evaluations. (lme4 searches without the slope,
-   with the optimiser BOBYQA, and takes 30 to 40 on the example data.)
+   how far, so that it needs about eight evaluations. (lme4 searches without the
+   slope, with the optimiser BOBYQA, and takes 30 to 40 on the example data.)
 4. Ask the engine for all the estimates at that ``theta``.
 
 Where to read more:
@@ -74,13 +74,17 @@ SCORING_DONE = 0.01
 # NEWTON_MAX_JUMP, or no arrival within NEWTON_MAX_STEPS jumps, means that the search is
 # still too far from the optimum for this to work. After a jump shorter than
 # NEWTON_SAME_HESSIAN the rate is not measured again, because over so short a distance
-# it cannot have changed by more than about a part in a thousand.
+# it cannot have changed by more than about a part in a hundred. The next jump then
+# falls short by about a hundredth of its own length, and the one after it makes that
+# up. Measuring the rate again would take an evaluation for each factor, where another
+# jump takes one. (Stage 1 stops within SCORING_DONE of where its next step would go,
+# so the first jump of stage 2 is usually shorter than this.)
 NEWTON_DIFFERENCE = 1e-5
 NEWTON_DONE = 1e-6
 NEWTON_TRUSTED_JUMP = 0.1
 NEWTON_MAX_JUMP = 0.5
 NEWTON_MAX_STEPS = 6
-NEWTON_SAME_HESSIAN = 1e-3
+NEWTON_SAME_HESSIAN = 0.01
 # Stage 3 is used only if stage 2 cannot confirm the optimum. It follows the slope of
 # the criterion downhill (scipy's L-BFGS-B) from where the search stands, and stage 2
 # is then tried again. Its first step changes no omega by more than
@@ -290,14 +294,14 @@ def fit_lmm(
 
     The search steps towards the optimum by the slope of the criterion, then jumps to
     it by Newton's method, which also confirms that it has arrived (see ``_search``). It
-    needs about ten evaluations of the criterion, each with its slope, which costs two
+    needs about eight evaluations of the criterion, each with its slope, which costs two
     to three times as much as the criterion alone. That holds from 5,000 records to
     millions.
 
     The result does not depend on ``start``, to the precision of the search, and the
     number of evaluations depends on it only a little. From the ``theta`` of a fit of
-    similar data, as in a bootstrap, the search saves an evaluation or two (nine against
-    ten on the example data, from a ``theta`` 10% off), because most of them go on
+    similar data, as in a bootstrap, the search saves an evaluation (seven against
+    eight on the example data, from a ``theta`` 10% off), because most of them go on
     confirming the optimum, wherever the search starts. Only a start at the optimum
     itself saves more (it takes three). A second fit from a different ``start`` is a
     way of checking the first: both should end at the same ``theta``.

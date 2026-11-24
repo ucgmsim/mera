@@ -420,7 +420,7 @@ the cost of d alone. The search has up to four stages.
    steps, until they are shorter than 10<sup>−8</sup>. It is slower, but it depends on
    nothing that the other stages do.
 
-A fit usually takes about 10 evaluations of d and its slope, and stages 1 and 2 are
+A fit usually takes about 8 evaluations of d and its slope, and stages 1 and 2 are
 enough. A search that only compares values takes 50 or more to pin θ down as closely.
 (lme4's is of that kind. With its default settings it stops earlier, after 30 to 40
 evaluations on the example data.) The walkthrough script keeps to that kind of search

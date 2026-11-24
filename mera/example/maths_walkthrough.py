@@ -253,12 +253,14 @@ def find_theta(model: Model) -> np.ndarray:
         The best theta, one value per grouping factor.
     """
     n_factors = model.level_factor.max() + 1
-    # As in mera.lmm.fit_lmm, the optimiser searches over omega = log(1 + theta^2) for
-    # each factor, starting from theta = 1 and never going below theta = 0.
+    # Much as in mera.lmm.fit_lmm, the optimiser searches over omega = log(1 + theta^2)
+    # for each factor, starting from theta = 1 and never going below theta = 0.
+    # (fit_lmm's omega also has the number of records per level in it, which matters to
+    # a search that takes its steps from the slope of the criterion, as fit_lmm's does.)
     #
-    # COBYQA only compares values of the criterion. fit_lmm also uses the slope of the
-    # criterion, which the Rust engine computes, and arrives at the same theta in about
-    # a fifth of the evaluations. This search is the one it keeps in reserve.
+    # COBYQA only compares values of the criterion. fit_lmm also uses the slope, which
+    # the Rust engine computes, and arrives at the same theta in about a fifth of the
+    # evaluations. This search is the one it keeps as its last resort.
     result = minimize(
         lambda omega: evaluate(_theta_from(omega), model).deviance,
         np.full(n_factors, np.log(2.0)),

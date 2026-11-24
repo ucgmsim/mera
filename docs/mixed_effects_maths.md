@@ -388,35 +388,45 @@ walks downhill until it reaches the bottom of the valley.
 What keeps the walk short is knowing the *slope* of d at each point it visits: how fast
 d changes as each θ changes (its *gradient*). The slope has a formula, given at the end
 of this section, and MERA's engine computes it together with d, for two to three times
-the cost of d alone. The search has up to three stages.
+the cost of d alone. The search has up to four stages.
 
-1. **Downhill along the slope.** Step from the starting point in the direction in which
-   d falls fastest. After each step, compare the slopes before and after it: how much
-   the slope changed over the step shows how the landscape curves, and that sets the
-   direction and the length of the next step. This is the optimiser L-BFGS-B, in scipy.
-   The stage ends when a step lowers d by less than a billionth of its value.
-2. **Newton's method, to confirm and finish.** At the bottom of the valley the slope is
+1. **Steps towards the bottom.** From the slope where the search stands, work out where
+   the bottom would be if each grouping factor were the only one in the model, and step
+   there. For a factor that really is alone, that is the answer in one step (the formula
+   is below). With several factors it is not, because what one factor explains another
+   cannot. But a step gets most of the way from any distance, and does not go far past
+   the bottom, and the next step corrects it. The stage takes up to six steps, and stops
+   earlier when the next one would be short.
+2. **Newton's method, to finish and confirm.** At the bottom of the valley the slope is
    zero. The search evaluates the slope again a short distance away, once for each
    factor, which shows how fast the slope changes around the point it has reached. From
    that it calculates how far away the slope would be zero. If that is less than
    10<sup>−6</sup> (in the variable ω, defined below), the search has arrived. Otherwise
    it jumps to that point and checks again from there.
-3. **Without the slope, if the check fails.** Rarely, stage 2 cannot confirm the
-   minimum: the jump it calculates is too long to trust, or the landscape does not curve
-   upwards in every direction, as it must at the bottom of a valley. The search then
-   continues with COBYQA, an optimiser in scipy that only compares values of d. It fits
-   a simple curved surface (a quadratic) through the values at a few points, steps to
-   the lowest point of that surface, and repeats with ever shorter steps, until they
-   are shorter than 10<sup>−8</sup>. It is slower, but it depends on nothing that the
-   other stages do.
+3. **Downhill along the slope, if the check fails.** Sometimes stage 2 cannot confirm
+   the minimum: the jump it calculates is too long to trust, or the landscape does not
+   curve upwards in every direction, as it must at the bottom of a valley. That happens
+   where the factors overlap so much that the steps of stage 1 make slow progress (where
+   the levels of one factor are whole groups of another's, for example). The search
+   then steps in the direction in which d falls fastest. After each step, it compares
+   the slopes before and after it: how much the slope changed over the step shows how
+   the landscape curves, and that sets the direction and the length of the next step.
+   This is the optimiser L-BFGS-B, in scipy. It ends when a step lowers d by less than a
+   billionth of its value, and stage 2 is tried again.
+4. **Without the slope, as the last resort.** If stage 2 still cannot confirm the
+   minimum, the search continues with COBYQA, an optimiser in scipy that only compares
+   values of d. It fits a simple curved surface (a quadratic) through the values at a
+   few points, steps to the lowest point of that surface, and repeats with ever shorter
+   steps, until they are shorter than 10<sup>−8</sup>. It is slower, but it depends on
+   nothing that the other stages do.
 
-A fit usually takes about 10 evaluations of d and its slope. A search that only compares
-values takes 50 or more to pin θ down as closely. (lme4's is of that kind. With its
-default settings it stops earlier, after 30 to 40 evaluations on the example data.) The
-walkthrough script keeps to that kind of search (`find_theta`), because it is shorter to
-write down, and it arrives at the same θ.
+A fit usually takes about 10 evaluations of d and its slope, and stages 1 and 2 are
+enough. A search that only compares values takes 50 or more to pin θ down as closely.
+(lme4's is of that kind. With its default settings it stops earlier, after 30 to 40
+evaluations on the example data.) The walkthrough script keeps to that kind of search
+(`find_theta`), because it is shorter to write down, and it arrives at the same θ.
 
-Four details matter.
+Six details matter.
 
 **The starting point** is θ = 1 for each factor, as in lme4.
 
@@ -429,24 +439,59 @@ and all its terms are zero.
 **The search variable.** The search is not over θ itself but over
 
 ```math
-\omega = \log(1 + \theta^2)
+\omega = \log(1 + m\,\theta^2)
 ```
 
-for each factor, which is converted back afterwards. There are two reasons:
+for each factor, which is converted back afterwards. m is the average number of records
+per level of the factor: per event, or per site. The mean of the m records of a level
+has m times less noise than one record, so mθ² says how much larger the variance of the
+factor's terms is than the noise in what the data tell about one of them. There are
+three reasons for searching over ω:
 
-- Near zero, ω is θ². d depends on θ only through θ², which makes d flat at θ = 0: its
+- Near zero, ω is mθ². d depends on θ only through θ², which makes d flat at θ = 0: its
   slope there is zero whether or not zero is the best value, and a search can stop there
   by mistake when the true optimum is a small positive value. In θ² there is no such
   flat spot.
-- For large θ, ω is 2 log θ. Whether θ is 10 or 1,000, a step of a given size in ω then
-  changes d by a similar amount, so the same step sizes work across the whole range.
+- For large θ, ω is 2 log θ plus a constant. Whether θ is 10 or 1,000, a step of a given
+  size in ω then changes d by a similar amount, so the same step sizes work across the
+  whole range.
+- The m puts the change from the one behaviour to the other where d has it: at mθ² of
+  about 1. With one record per level that is at θ = 1, and with ten thousand records
+  per event it is at θ = 0.01. d then curves in ω by a similar amount wherever the
+  search is: roughly by the number of levels of the factor, because each level adds its
+  own bit of information about the factor's standard deviation. Without the m, a step
+  of the right length at θ = 1 was hundreds of times too long at θ = 0.2 for such data,
+  and a fit of 6.8 million records leapt to θ = 0 and to the largest θ allowed, where
+  its arithmetic failed.
 
-In stage 1, each ω is also multiplied by the square root of the number of levels of its
-factor. d curves more sharply in the ω of a factor with more levels, roughly in
-proportion to their number, because each level adds its own bit of information about the
-factor's standard deviation. The multiplication makes the curvatures alike, which is
-what L-BFGS-B assumes when it starts, and saves the evaluations that it would spend
-finding out otherwise.
+In stage 3, each ω is also multiplied by the square root of how sharply d curves in it,
+which stage 2 has just measured. (Where it did not, the number of levels of the factor
+stands in.) That makes the curvatures alike, which is what L-BFGS-B assumes when it
+starts.
+
+**The step of stage 1.** Take a factor that is alone in the model, with m records in
+each of its q levels, and write v = θ² + 1/m. The slope of d with respect to θ² is then
+q (1/v − v̂/v²), where v̂ is the value of v at the bottom. So the slope at any v gives
+v̂ at once: v̂ = v − v² × slope / q. With levels of different sizes m<sub>i</sub>, q/v²
+becomes a sum over the levels, and the step for factor k is
+
+```math
+\theta_k^2 \;\leftarrow\; \theta_k^2 \;-\; \frac{\partial d}{\partial(\theta_k^2)}
+\Big/ \sum_i \left(\theta_k^2 + \frac{1}{m_i}\right)^{-2}
+```
+
+kept at or above zero, for every factor at once. (Statisticians call the sum the
+*information* about θ², and the step a *Fisher scoring* step.)
+
+**A θ that cannot be evaluated.** Step 5 of section 6 finds XᵀV<sup>−1</sup>X by
+subtracting two numbers. At a very large θ, on data with many records per event, they
+agree in their first twelve digits or more, and too few digits are left. The engine then
+reports an error instead of a wrong number. The search treats such a θ as worse than any
+other, and goes on from the points it has. Only if the search starts there, or ends up
+pressed against such points, is the fit given up (see the end of this section). The
+sums over all records in section 6 are accumulated together with their rounding errors,
+so that they are good to the last digit however many records there are: with plain sums
+the subtraction lost its digits at a θ a hundred times smaller.
 
 **The slope.** For factor k, the slope of d with respect to θ<sub>k</sub>² is a sum over
 the levels i of that factor:
@@ -463,14 +508,18 @@ formula is at hand after the recipe of section 6, except the entries of A<sup>�
 Section 8 says how those are found without inverting A. (The engine computes
 1 − (A<sup>−1</sup>)<sub>ii</sub> in an equivalent form that involves no subtraction,
 which would lose digits when (A<sup>−1</sup>)<sub>ii</sub> is close to 1: see
-`CrossedModel::deviance_and_gradient` in `model.rs`.) Since θ² = e<sup>ω</sup> − 1, the
-slope with respect to ω is this one multiplied by 1 + θ<sub>k</sub>².
+`CrossedModel::deviance_and_gradient` in `model.rs`.) Since θ² = (e<sup>ω</sup> − 1)/m,
+the slope with respect to ω is this one multiplied by θ<sub>k</sub>² + 1/m.
 
 The tests check the formula against the change of d between two nearby values of θ
 (`test_rust_gradient_matches_differences_of_the_criterion` in `tests/test_criterion.py`).
 
 If the search runs out of evaluations before it converges, `run_mera` warns and names the
-IM.
+IM. If it ends at the largest θ allowed (ten thousand), or pressed against θ that
+cannot be evaluated, the model explains the data almost exactly, as it does for
+synthetic data made without noise: nothing is then left to estimate the residual
+standard deviation from, and the fit is refused with an error that says so. An error
+raised during the search lists the θ that it tried.
 
 ## 8. The results at the best θ
 
@@ -573,7 +622,8 @@ uses.
 | **u** | the random effects on a common scale: **b** = Λ**u** | `u` (walkthrough) | |
 | r² | penalised residual sum of squares | `r2` | |
 | d(θ) | profiled REML criterion | `deviance` | |
-| ω | log(1 + θ²), the search variable | `omega` | |
+| ω | log(1 + mθ²), the search variable | `omega` | |
+| m | average number of records per level of a factor (section 7) | `records` | |
 
 Mind two clashes of names.
 

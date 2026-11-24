@@ -284,10 +284,10 @@ With four threads, 200 refits of the 5,218 records of the example data took 0.7 
 instead of 2.1.
 
 `fit_lmm` also takes a `start`: the `theta` from which the search sets out. Starting each
-refit from the `theta` of the fit of the full data does not make it quicker, because the
-search needs about ten evaluations of the criterion (`fit.n_evals`) wherever it starts.
-What `start` is good for is checking a fit: a search from somewhere else should end at
-the same `theta`.
+refit from the `theta` of the fit of the full data saves little, an evaluation or two of
+the ten or so that a search needs (`fit.n_evals`), because most of them go on confirming
+the optimum, wherever the search starts. What `start` is good for is checking a fit: a
+search from somewhere else should end at the same `theta`.
 
 ## 2. With small changes to the Python
 

@@ -394,6 +394,7 @@ mod tests {
     // an assembly bug would fail those too, but only as a wrong result. These tests are
     // kept because they pinpoint which part of the assembly broke.
     use super::*;
+    use approx::assert_abs_diff_eq;
 
     // Five observations: events [0, 0, 1, 1, 2], sites [0, 1, 0, 1, 1].
     // Stacked levels: events 0..3, sites 3..5.
@@ -533,7 +534,9 @@ mod tests {
         let events = (0..n).map(|r| r % 2).collect();
         let x = vec![1.0 / (n as f64).sqrt(); n];
         let d = Design::from_full_codes(&[events], &vec![0.0; n], &x, 1).unwrap();
-        assert!((d.yx_yx[3] - 1.0).abs() <= 4.0 * f64::EPSILON);
-        assert!((d.zt_yx[2] + d.zt_yx[3] - (n as f64).sqrt()).abs() <= 1e-12);
+        // X'X is entry (1, 1) of [y X]'[y X], and Z'X the second column of Z'[y X].
+        assert_abs_diff_eq!(d.yx_yx[3], 1.0, epsilon = 4.0 * f64::EPSILON);
+        let sum_of_x = d.zt_yx[2] + d.zt_yx[3];
+        assert_abs_diff_eq!(sum_of_x, (n as f64).sqrt(), epsilon = 1e-12);
     }
 }

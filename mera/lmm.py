@@ -750,9 +750,12 @@ def _search(
     tried: list[tuple[np.ndarray, float | None]] = []
     # the lowest criterion found so far, and where
     best: tuple[float, np.ndarray] = (np.inf, omega_start)
-    # The criterion and its slope at every omega where both were found. A stage starts
-    # where the one before it stopped, and must not pay for that evaluation again.
+    # The criterion at every omega where it was found, with its slope (empty if only
+    # the criterion was asked for). A stage starts where the one before it stopped, and
+    # must not pay for that evaluation again.
     known: dict[bytes, tuple[float, np.ndarray]] = {}
+    # the engine's error at the last theta that it could not evaluate
+    refusal: RuntimeError | None = None
 
     def evaluate(
         omega: np.ndarray, with_slope: bool
@@ -780,9 +783,10 @@ def _search(
         RuntimeError
             If the engine cannot evaluate the criterion at the first omega of the search.
         """
-        nonlocal best
-        if with_slope and omega.tobytes() in known:
-            return known[omega.tobytes()]
+        nonlocal best, refusal
+        key = omega.tobytes()
+        if key in known and (known[key][1].size > 0 or not with_slope):
+            return known[key]
         if len(tried) >= MAX_EVALUATIONS:
             raise _OutOfEvaluationsError
         theta = _theta_from(omega, records)
@@ -795,17 +799,17 @@ def _search(
                 gradient = np.exp(omega) / records * np.asarray(slope_in_theta2)
             else:
                 value = model.deviance(theta.tolist())
-        except RuntimeError:
+        except RuntimeError as error:
             tried.append((theta, None))
             if len(tried) == 1:
                 # where the search starts: there is nowhere to back away to
                 raise
+            refusal = error
             return None
         tried.append((theta, value))
         if value < best[0]:
             best = (value, omega.copy())
-        if with_slope:
-            known[omega.tobytes()] = (value, gradient)
+        known[key] = (value, gradient)
         return value, gradient
 
     def slope(omega: np.ndarray) -> tuple[float, np.ndarray] | None:
@@ -852,8 +856,6 @@ def _search(
         return max(found) + max(max(found) - min(found), 1.0)
 
     try:
-        # Each stage starts where the one before it stopped. The criterion and its slope
-        # there are known by then, so asking for them again costs no evaluation.
         # ---- Stage 1: scoring steps ----
         omega = _scoring_steps(slope, omega_start, omega_max, level_sizes)
         # ---- Stage 2: Newton's method ----
@@ -875,13 +877,14 @@ def _search(
             # ---- Stage 4: without the slope ----
             n_before = len(tried)
             omega, failure = _without_slope(value, worse_than_any, omega, omega_max)
-            # Where this last search met a theta that cannot be evaluated, it was on
-            # its way there and could go no further: the criterion was still falling.
+            # If this last search met a theta that cannot be evaluated, it ended among
+            # thetas where the arithmetic has run out of digits, and the criterion
+            # there is not to be relied on: nothing confirms the theta that it returns.
             if any(criterion is None for _, criterion in tried[n_before:]):
                 raise ValueError(
                     "the search for theta ended where the criterion can no longer be "
                     f"evaluated: {NO_RESIDUAL_LEFT}"
-                )
+                ) from refusal
         # A search that ends at the upper limit was stopped on its way up: see
         # MAX_THETA. (It ends within rounding of the limit, hence the small allowance.)
         at_limit = omega >= omega_max - 1e-4
@@ -1238,32 +1241,26 @@ def _note_of(tried: Sequence[tuple[np.ndarray, float | None]]) -> str:
     Returns
     -------
     str
-        The thetas and criteria: the first few and the last few, if there are many.
+        The thetas and criteria: the first few and the last few, if there are many,
+        then how many could not be evaluated and the last of those.
     """
-
-    def described(theta: np.ndarray, criterion: float | None) -> str:
-        """One evaluation, as text.
-
-        Parameters
-        ----------
-        theta : np.ndarray
-            Where the criterion was asked for.
-        criterion : float or None
-            The criterion there, None if it could not be evaluated.
-
-        Returns
-        -------
-        str
-            The theta, and the criterion in brackets.
-        """
-        at = ", ".join(f"{t:.6g}" for t in theta)
+    shown = []
+    refused = []
+    for theta, criterion in tried:
+        at = "[" + ", ".join(f"{t:.6g}" for t in theta) + "]"
+        if criterion is None:
+            refused.append(at)
         found = "not evaluated" if criterion is None else f"criterion {criterion:.6f}"
-        return f"[{at}] ({found})"
-
-    shown = [described(theta, criterion) for theta, criterion in tried]
+        shown.append(f"{at} ({found})")
     if len(shown) > 12:
         shown = [*shown[:3], f"... {len(shown) - 10} more ...", *shown[-7:]]
-    return "the search tried theta = " + ", ".join(shown)
+    note = "the search tried theta = " + ", ".join(shown)
+    if refused:
+        note += (
+            f"; {len(refused)} of the {len(tried)} could not be evaluated, the last "
+            f"at {refused[-1]}"
+        )
+    return note
 
 
 def _theta_from(omega: np.ndarray, records: np.ndarray) -> np.ndarray:

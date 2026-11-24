@@ -17,7 +17,7 @@ from example_data import (
 from large_data import anova_estimates, balanced_design
 
 from mera.example import maths_walkthrough as walkthrough
-from mera.lmm import _encode_labels, _search, fit_lmm
+from mera.lmm import _encode_labels, _note_of, _search, fit_lmm
 
 
 @pytest.mark.parametrize("data, intercept, site_term", LME4_FITS)
@@ -637,7 +637,9 @@ def test_a_search_that_ends_against_refused_thetas_is_an_error(
     with pytest.raises(ValueError, match="can no longer be evaluated") as raised:
         _search(cast("Any", model), best - 0.4, NO_LIMIT, ONE_RECORD_PER_LEVEL)
     assert model.refused > 0
-    assert "not evaluated" in raised.value.__notes__[0]
+    assert "could not be evaluated, the last at [" in raised.value.__notes__[0]
+    # the engine's own message is kept, as the cause of this error
+    assert "Cholesky factorisation failed" in str(raised.value.__cause__)
 
 
 def test_the_downhill_search_crosses_a_nearly_flat_valley(
@@ -665,9 +667,26 @@ def test_the_downhill_search_crosses_a_nearly_flat_valley(
     assert n_evals <= 40
 
 
-def test_the_search_evaluates_no_theta_twice() -> None:
+# Settings that end the search in each of its stages, for a start too far from the
+# minimum for Newton's method: as they are (stage 2 confirms after stage 3), with no
+# Newton jumps allowed (stage 4 finishes), and with none of any length (the same, after
+# Newton's method has measured the curvature each time).
+ENDS_IN_EACH_STAGE = [
+    {"SCORING_MAX_STEPS": 0},
+    {"SCORING_MAX_STEPS": 0, "NEWTON_MAX_STEPS": 0},
+    {"SCORING_MAX_STEPS": 0, "NEWTON_MAX_JUMP": 0.0},
+]
+
+
+@pytest.mark.parametrize("settings", ENDS_IN_EACH_STAGE)
+def test_the_search_evaluates_no_theta_twice(
+    monkeypatch: pytest.MonkeyPatch, settings: dict[str, float]
+) -> None:
     """A stage starts where the one before it stopped, and the criterion there is
-    known. On large data an evaluation takes seconds, so it is not repeated."""
+    known. On large data an evaluation takes seconds, so it is not repeated, whichever
+    stages the search goes through."""
+    for setting, value in settings.items():
+        monkeypatch.setattr(f"mera.lmm.{setting}", value)
     best = np.array([3.0, 3.0])
     model = Bowl(best, steepness=np.array([60.0, 24.0]))
     _, n_evals, _ = _search(
@@ -675,6 +694,22 @@ def test_the_search_evaluates_no_theta_twice() -> None:
     )
     assert n_evals == len(model.tried)
     assert len({tuple(theta) for theta in model.tried}) == len(model.tried)
+
+
+def test_the_note_of_a_search_says_which_thetas_were_not_evaluated() -> None:
+    """The note on an error lists the first and the last thetas of a long search. A
+    theta that could not be evaluated is what the reader most needs, wherever it came:
+    the note counts them and gives the last."""
+    tried: list[tuple[np.ndarray, float | None]] = [
+        (np.array([1.0 + i, 2.0]), 100.0 - i) for i in range(30)
+    ]
+    tried[10] = (np.array([123.0, 0.5]), None)
+    note = _note_of(tried)
+    assert note.startswith("the search tried theta = [1, 2] (criterion 100.000000)")
+    assert "[30, 2] (criterion 71.000000)" in note
+    assert "1 of the 30 could not be evaluated, the last at [123, 0.5]" in note
+    # and nothing is said of it when every theta was evaluated
+    assert "could not be evaluated" not in _note_of(tried[:10])
 
 
 @pytest.mark.parametrize("limit", [1, 2, 5, 9])

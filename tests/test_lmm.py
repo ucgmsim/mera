@@ -1,4 +1,3 @@
-from types import SimpleNamespace
 from typing import Any, cast
 
 import numpy as np
@@ -15,6 +14,7 @@ from example_data import (
     groups_of,
     synthetic,
 )
+from large_data import anova_estimates, balanced_design
 
 from mera.example import maths_walkthrough as walkthrough
 from mera.lmm import _encode_labels, _search, fit_lmm
@@ -72,53 +72,6 @@ def test_weak_effect_is_not_fitted_as_zero(example_residuals: pd.DataFrame) -> N
     site_only = fit_lmm(y, [df["stat_id"].to_numpy()], intercept=False)
     assert fit.theta[0] > 0.0
     assert fit.deviance < site_only.deviance - 1e-3
-
-
-def balanced_design(
-    n_events: int, n_sites: int, sd_event: float, sd_site: float
-) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """A response with residual SD 1 where every site records every event exactly once,
-    with the event and site label of each observation."""
-    rng = np.random.default_rng(3)
-    events = np.repeat(np.arange(n_events), n_sites)
-    sites = np.tile(np.arange(n_sites), n_events)
-    y = (
-        0.2
-        + sd_event * rng.normal(size=n_events)[events]
-        + sd_site * rng.normal(size=n_sites)[sites]
-        + rng.normal(size=events.size)
-    )
-    return y, events, sites
-
-
-def anova_estimates(
-    y: np.ndarray, n_events: int, n_sites: int
-) -> tuple[np.ndarray, float]:
-    """REML's (theta_event, theta_site) and sigma for :func:`balanced_design`, in closed
-    form.
-
-    For a balanced design, the REML estimates are the textbook two-way analysis of
-    variance (ANOVA) ones, as long as those are positive (Searle, Casella & McCulloch
-    1992, *Variance Components*, section 4.7): the residual variance is the residual mean
-    square, and each factor's variance is its mean square less the residual one, over the
-    number of observations per level.
-    """
-    table = y.reshape(n_events, n_sites)
-    event_means = table.mean(axis=1, keepdims=True)
-    site_means = table.mean(axis=0, keepdims=True)
-    mean = table.mean()
-    ms_event = n_sites * ((event_means - mean) ** 2).sum() / (n_events - 1)
-    ms_site = n_events * ((site_means - mean) ** 2).sum() / (n_sites - 1)
-    ms_residual = ((table - event_means - site_means + mean) ** 2).sum() / (
-        (n_events - 1) * (n_sites - 1)
-    )
-    variance_ratios = np.array(
-        [
-            (ms_event / ms_residual - 1) / n_sites,
-            (ms_site / ms_residual - 1) / n_events,
-        ]
-    )
-    return np.sqrt(variance_ratios), float(np.sqrt(ms_residual))
 
 
 @pytest.mark.parametrize("sd_event", [1.0, 30.0, 300.0])
@@ -314,8 +267,8 @@ def test_a_start_at_the_optimum_saves_evaluations(
     example_residuals: pd.DataFrame,
 ) -> None:
     """A search that starts from the theta of an earlier fit of the same data ends at
-    the same optimum, in fewer evaluations (5 against 9 here). A start that is only
-    near the optimum, as for refits of similar data, saves none: see fit_lmm's notes."""
+    the same optimum, in fewer evaluations (3 against 10 here). A start that is only
+    near the optimum, as for refits of similar data, saves one: see fit_lmm's notes."""
     y, groups = fit_inputs(example_residuals, "PGA", True)
     cold = fit_lmm(y, groups)
     warm = fit_lmm(y, groups, start=cold.theta)
@@ -515,9 +468,9 @@ def test_beta_cov_is_the_covariance_of_the_fixed_effects() -> None:
 def test_the_search_uses_the_gradient_and_needs_few_evaluations(
     example_residuals: pd.DataFrame,
 ) -> None:
-    """The search follows the slope of the criterion, which takes far fewer
-    evaluations than a search that only compares values of it (9 against about 50
-    here). test_matches_lme4 checks where this fit ends."""
+    """The search takes its steps from the slope of the criterion, which takes far
+    fewer evaluations than a search that only compares values of it (10 against about
+    50 here). test_matches_lme4 checks where this fit ends."""
     y, groups = fit_inputs(example_residuals, "PGA", True)
     fit = fit_lmm(y, groups)
     assert fit.converged
@@ -554,43 +507,189 @@ def test_the_search_without_derivatives_finishes_what_the_gradient_search_cannot
     np.testing.assert_array_equal(fallback.theta == 0.0, usual.theta == 0.0)
 
 
+class Bowl:
+    """Stands in for the engine's model, with a criterion that is a smooth bowl in omega:
+    ``lowest`` plus the sum of ``steepness * (cosh(omega - best) - 1)``, which is lowest
+    at ``best``.
+
+    The tests give every level one record, for which omega is ``log(1 + theta^2)``.
+    A theta above ``refuse_above`` is refused with the error that the engine raises
+    where its arithmetic fails.
+    """
+
+    def __init__(
+        self,
+        best: np.ndarray,
+        steepness: np.ndarray,
+        refuse_above: float = np.inf,
+        lowest: float = 0.0,
+    ) -> None:
+        self.best = best
+        self.steepness = steepness
+        self.refuse_above = refuse_above
+        self.lowest = lowest
+        self.refused = 0
+        self.tried: list[list[float]] = []
+        self.calls_without_slope = 0
+
+    def deviance_and_gradient(self, theta: list[float]) -> tuple[float, np.ndarray]:
+        self.tried.append(theta)
+        if max(theta) > self.refuse_above:
+            self.refused += 1
+            raise RuntimeError("Cholesky factorisation failed: refused for the test")
+        omega = np.log1p(np.square(theta))
+        bowl = np.sum(self.steepness * (np.cosh(omega - self.best) - 1.0))
+        slope_in_omega = self.steepness * np.sinh(omega - self.best)
+        # the engine's gradient is with respect to theta squared
+        return float(self.lowest + bowl), slope_in_omega / np.exp(omega)
+
+    def deviance(self, theta: list[float]) -> float:
+        self.calls_without_slope += 1
+        return self.deviance_and_gradient(theta)[0]
+
+
+# For the tests that call the search directly: two factors of 30 and 12 levels with one
+# record each, and no limit on omega that the tests come near.
+ONE_RECORD_PER_LEVEL = [np.ones(30), np.ones(12)]
+NO_LIMIT = np.full(2, 15.0)
+
+
 def test_confirming_a_short_jump_takes_one_evaluation(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """After a short Newton jump the Hessian is not measured again, because it cannot
     have changed: one evaluation of the slope at the new point confirms the optimum.
 
-    The criterion here is a smooth bowl with its minimum at ``best``, and the first
-    stage is replaced by one that stops a ten-thousandth away from it, so that the
-    evaluations of the second stage can be counted: one where the first stage stops, two
-    for the Hessian, and one after the jump.
+    The search starts a ten-thousandth away from the minimum of a bowl, and the first
+    stage is given no steps, so that the evaluations of the second can be counted: one
+    at the start, two for the Hessian, and one after the jump.
     """
     best = np.array([0.6, 1.1])
-    steepness = np.array([3.0, 5.0])
-
-    class Bowl:
-        """Stands in for the engine's model: sum of steepness * (cosh(omega - best) - 1)."""
-
-        def deviance_and_gradient(self, theta: list[float]) -> tuple[float, np.ndarray]:
-            omega = np.log1p(np.square(theta))
-            value = float(np.sum(steepness * (np.cosh(omega - best) - 1.0)))
-            slope_in_omega = steepness * np.sinh(omega - best)
-            # the engine's gradient is with respect to theta squared
-            return value, slope_in_omega / np.exp(omega)
-
-    def stops_nearby(fun: Any, x0: np.ndarray, **options: Any) -> SimpleNamespace:
-        """In place of scipy's minimize: evaluates once near the optimum and stops."""
-        stretch = x0 / np.log(2.0)  # the search starts every omega at log(2)
-        x = (best + 1e-4) * stretch
-        _, slope = fun(x)
-        return SimpleNamespace(x=x, jac=slope, status=0)
-
-    monkeypatch.setattr("mera.lmm.minimize", stops_nearby)
-    start = np.full(2, np.log(2.0))
-    omega, n_evals, failure = _search(cast("Any", Bowl()), start, 10.0, [30, 12])
+    monkeypatch.setattr("mera.lmm.SCORING_MAX_STEPS", 0)
+    model = Bowl(best, steepness=np.array([3.0, 5.0]))
+    omega, n_evals, failure = _search(
+        cast("Any", model), best + 1e-4, NO_LIMIT, ONE_RECORD_PER_LEVEL
+    )
     assert failure is None
     np.testing.assert_allclose(omega, best, atol=1e-9)
     assert n_evals == 4
+
+
+def test_the_search_backs_away_from_a_theta_that_cannot_be_evaluated(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Where the engine's arithmetic fails, it raises an error. For a theta that the
+    search only tried on its way, that is no reason to give up the fit: such a theta is
+    treated as worse than any other, and the search goes on from the others.
+
+    Here the downhill search of the third stage is made to step that far. The stages
+    before it are given no steps, so it starts 2 from the minimum with no measured
+    curvature to go by, and its first step is allowed to be long: it lands at an omega
+    of about 8, where theta is 60 and refused.
+    """
+    best = np.array([3.0, 3.0])
+    monkeypatch.setattr("mera.lmm.SCORING_MAX_STEPS", 0)
+    monkeypatch.setattr("mera.lmm.NEWTON_MAX_STEPS", 0)
+    monkeypatch.setattr("mera.lmm.DOWNHILL_FIRST_STEP", 8.0)
+    model = Bowl(best, steepness=np.array([60.0, 24.0]), refuse_above=10.0)
+    omega, _, failure = _search(
+        cast("Any", model), best - 2.0, NO_LIMIT, ONE_RECORD_PER_LEVEL
+    )
+    assert model.refused > 0
+    assert failure is None
+    np.testing.assert_allclose(omega, best, atol=1e-4)
+
+
+def test_newtons_method_gives_way_where_it_cannot_measure_the_curvature(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Newton's method measures how the criterion curves by evaluating it a little
+    further on in each omega. If that cannot be evaluated, the search goes on by the
+    downhill search, which here leads away from where theta is refused."""
+    best = np.array([1.0, 1.0])
+    start = np.array([2.0, 1.0])
+    monkeypatch.setattr("mera.lmm.SCORING_MAX_STEPS", 0)
+    # refused from just above the start: the theta of an omega 5e-6 further on
+    just_above = float(np.sqrt(np.expm1(start[0] + 5e-6)))
+    model = Bowl(best, steepness=np.array([60.0, 24.0]), refuse_above=just_above)
+    omega, _, failure = _search(
+        cast("Any", model), start, NO_LIMIT, ONE_RECORD_PER_LEVEL
+    )
+    assert model.refused > 0
+    assert failure is None
+    np.testing.assert_allclose(omega, best, atol=1e-6)
+
+
+def test_a_search_that_ends_against_refused_thetas_is_an_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """If the criterion is still falling where it can no longer be evaluated, the last
+    theta that could be is not the answer. Here the minimum of the bowl is at a theta
+    of 4.4, and every theta above 4 is refused."""
+    best = np.array([3.0, 3.0])
+    monkeypatch.setattr("mera.lmm.SCORING_MAX_STEPS", 0)
+    model = Bowl(best, steepness=np.array([60.0, 24.0]), refuse_above=4.0)
+    with pytest.raises(ValueError, match="can no longer be evaluated") as raised:
+        _search(cast("Any", model), best - 0.4, NO_LIMIT, ONE_RECORD_PER_LEVEL)
+    assert model.refused > 0
+    assert "not evaluated" in raised.value.__notes__[0]
+
+
+def test_the_downhill_search_crosses_a_nearly_flat_valley(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Where the criterion hardly changes with a theta (as it does for a factor of a few
+    levels whose levels each hold a whole group of another factor's), its slope is tiny
+    far from the minimum too. The downhill search took a first step in proportion to
+    the slope, which lowered the criterion by so little that it stopped at once, and the
+    slow search without the slope had to walk the whole way (150 evaluations for one
+    such fit). Its first step now has a set length.
+
+    The bowl here is that shallow in its first omega, and the search starts 4 away from
+    the minimum in it, too far for Newton's method.
+    """
+    best = np.array([5.0, 3.0])
+    monkeypatch.setattr("mera.lmm.SCORING_MAX_STEPS", 0)
+    model = Bowl(best, steepness=np.array([1e-4, 50.0]), lowest=1000.0)
+    omega, n_evals, failure = _search(
+        cast("Any", model), best - [4.0, 0.0], NO_LIMIT, ONE_RECORD_PER_LEVEL
+    )
+    assert failure is None
+    assert model.calls_without_slope == 0
+    np.testing.assert_allclose(omega, best, atol=1e-5)
+    assert n_evals <= 40
+
+
+def test_the_search_evaluates_no_theta_twice() -> None:
+    """A stage starts where the one before it stopped, and the criterion there is
+    known. On large data an evaluation takes seconds, so it is not repeated."""
+    best = np.array([3.0, 3.0])
+    model = Bowl(best, steepness=np.array([60.0, 24.0]))
+    _, n_evals, _ = _search(
+        cast("Any", model), best - 2.0, NO_LIMIT, ONE_RECORD_PER_LEVEL
+    )
+    assert n_evals == len(model.tried)
+    assert len({tuple(theta) for theta in model.tried}) == len(model.tried)
+
+
+@pytest.mark.parametrize("limit", [1, 2, 5, 9])
+def test_the_search_stops_at_the_limit_on_evaluations(
+    monkeypatch: pytest.MonkeyPatch, limit: int
+) -> None:
+    """Whichever stage the search is in when it has used its evaluations, it stops there,
+    says so, and returns the best omega it has seen."""
+    best = np.array([3.0, 3.0])
+    monkeypatch.setattr("mera.lmm.SCORING_MAX_STEPS", 0)
+    monkeypatch.setattr("mera.lmm.MAX_EVALUATIONS", limit)
+    model = Bowl(best, steepness=np.array([60.0, 24.0]))
+    start = best - 2.0
+    omega, n_evals, failure = _search(
+        cast("Any", model), start, NO_LIMIT, ONE_RECORD_PER_LEVEL
+    )
+    assert n_evals == limit
+    assert failure == "the maximum number of evaluations was reached"
+    # no further from the minimum than the start
+    assert np.all(np.abs(omega - best) <= np.abs(start - best))
 
 
 def test_the_search_does_not_jump_where_the_criterion_does_not_curve_upwards() -> None:
@@ -613,7 +712,9 @@ def test_the_search_does_not_jump_where_the_criterion_does_not_curve_upwards() -
 
     model = Flat()
     start = np.full(2, np.log(2.0))
-    omega, n_evals, failure = _search(cast("Any", model), start, 10.0, [30, 12])
+    omega, n_evals, failure = _search(
+        cast("Any", model), start, NO_LIMIT, ONE_RECORD_PER_LEVEL
+    )
     assert failure is None
     assert model.calls_without_slope > 0
     assert n_evals > model.calls_without_slope

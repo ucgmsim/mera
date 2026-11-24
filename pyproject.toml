@@ -57,6 +57,11 @@ extend_exclude = ["tools"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+markers = [
+  "large: fits of millions of records, which take minutes and 4 GB of memory",
+]
+# The large fits are left out unless asked for: uv run pytest -m large
+addopts = "-m 'not large'"
 
 [tool.ruff]
 # The guides: their code blocks are laid out for reading (comments aligned in columns),
